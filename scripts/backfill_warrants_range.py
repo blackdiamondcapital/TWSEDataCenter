@@ -33,6 +33,31 @@ def parse_num(val: Any) -> float | None:
         return None
 
 
+def parse_change_sign(val: Any) -> int | None:
+    """MI_INDEX「漲跌(+/-)」常為 HTML，例如 <p style= color:green>-</p>。"""
+    if val is None:
+        return None
+    s = str(val)
+    if "+" in s or "＋" in s:
+        return 1
+    if "-" in s or "－" in s or "−" in s:
+        return -1
+    return None
+
+
+def parse_signed_price_change(row: list, idx: dict[str, int]) -> float | None:
+    """漲跌價差為絕對值，需搭配漲跌(+/-) 還原正負。"""
+    if "漲跌價差" not in idx:
+        return None
+    chg = parse_num(row[idx["漲跌價差"]])
+    if chg is None:
+        return None
+    sign = parse_change_sign(row[idx["漲跌(+/-)"]]) if "漲跌(+/-)" in idx else None
+    if sign:
+        return abs(chg) * sign
+    return chg
+
+
 def is_warrant_like(name: str | None) -> bool:
     s = name or ""
     return any(k in s for k in ("購", "售", "牛", "熊", "權證"))
@@ -85,7 +110,7 @@ def fetch_mi_index(trade_date: date) -> dict[str, dict] | None:
             "high_price": parse_num(row[idx["最高價"]]) if "最高價" in idx else None,
             "low_price": parse_num(row[idx["最低價"]]) if "最低價" in idx else None,
             "close_price": parse_num(row[idx["收盤價"]]) if "收盤價" in idx else None,
-            "price_change": parse_num(row[idx["漲跌價差"]]) if "漲跌價差" in idx else None,
+            "price_change": parse_signed_price_change(row, idx),
             "turnover": parse_num(row[idx["成交金額"]]) if "成交金額" in idx else None,
             "volume": volume_lots,
         }
