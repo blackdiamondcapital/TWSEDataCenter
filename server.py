@@ -10141,13 +10141,21 @@ def _warrant_price_change_from_row(close, price_change_raw):
     return chg, pct
 
 
+# 昨收只取近 10 曆日內、同名稱的上一筆有收盤，避免缺日／代號回收把漲跌拉歪。
+_WARRANT_PREV_CLOSE_LOOKBACK_DAYS = 10
 _TW_WARRANT_PREV_CLOSE_JOIN = """
                 LEFT JOIN LATERAL (
-                    SELECT p.close_price AS prev_close
+                    SELECT p.close_price AS prev_close, p.trade_date AS prev_trade_date
                     FROM tw_warrant_trade p
                     WHERE p.warrant_code = t.warrant_code
                       AND p.trade_date < t.trade_date
+                      AND p.trade_date >= t.trade_date - INTERVAL '10 days'
                       AND p.close_price IS NOT NULL
+                      AND (
+                        BTRIM(COALESCE(t.warrant_name, '')) = ''
+                        OR regexp_replace(COALESCE(p.warrant_name, ''), '\\s+', '', 'g')
+                           = regexp_replace(COALESCE(t.warrant_name, ''), '\\s+', '', 'g')
+                      )
                     ORDER BY p.trade_date DESC
                     LIMIT 1
                 ) twprev ON TRUE
@@ -10155,18 +10163,25 @@ _TW_WARRANT_PREV_CLOSE_JOIN = """
 
 _TPEX_WARRANT_PREV_CLOSE_JOIN = """
                 LEFT JOIN LATERAL (
-                    SELECT p.close_price AS prev_close
+                    SELECT p.close_price AS prev_close, p.trade_date AS prev_trade_date
                     FROM tpex_warrant_daily_quotes p
                     WHERE p.warrant_code = t.warrant_code
                       AND p.trade_date < t.trade_date
+                      AND p.trade_date >= t.trade_date - INTERVAL '10 days'
                       AND p.close_price IS NOT NULL
+                      AND (
+                        BTRIM(COALESCE(t.warrant_name, '')) = ''
+                        OR regexp_replace(COALESCE(p.warrant_name, ''), '\\s+', '', 'g')
+                           = regexp_replace(COALESCE(t.warrant_name, ''), '\\s+', '', 'g')
+                      )
                     ORDER BY p.trade_date DESC
                     LIMIT 1
                 ) tpprev ON TRUE
 """
 
-_TW_PRICE_CHANGE_SQL = 'COALESCE(t.close_price - twprev.prev_close, t.price_change) AS price_change'
-_TPEX_PRICE_CHANGE_SQL = 'COALESCE(t.close_price - tpprev.prev_close, t.price_change) AS price_change'
+# 優先用證交所／櫃買當日漲跌欄；缺值才用近期昨收推算。
+_TW_PRICE_CHANGE_SQL = 'COALESCE(t.price_change, t.close_price - twprev.prev_close) AS price_change'
+_TPEX_PRICE_CHANGE_SQL = 'COALESCE(t.price_change, t.close_price - tpprev.prev_close) AS price_change'
 
 # 權證代號會回收；主檔若還是舊券、名稱對不上就不要沿用到期日。
 _WARRANT_NAME_EQ_M = (
@@ -10193,50 +10208,56 @@ _RANK_DAYS_SQL = f'({_RANK_EXPIRY_SQL} - CURRENT_DATE)'
 
 
 def _apply_ranking_prev_close(cur, rows_raw, date_str):
-    """用前一交易日收盤回填漲跌；不依賴 price_change 欄是否有值。"""
+    """僅在缺漲跌欄時，用近 10 日內上一筆收盤回填；不覆蓋證交所／櫃買官方漲跌。"""
     if not rows_raw or not date_str:
         return
-    twse_codes = []
-    tpex_codes = []
+    need_twse = []
+    need_tpex = []
     for row in rows_raw:
         code = row.get('warrant_code')
         if not code:
             continue
+        if _warrant_row_num(row.get('price_change')) is not None:
+            continue
         market = str(row.get('market') or '').upper()
         if market == 'TPEX':
-            tpex_codes.append(code)
+            need_tpex.append(code)
         else:
-            twse_codes.append(code)
+            need_twse.append(code)
     prev_map = {}
-    if twse_codes:
+    if need_twse:
         cur.execute(
             """
-            SELECT DISTINCT ON (warrant_code) warrant_code, close_price
+            SELECT DISTINCT ON (warrant_code) warrant_code, close_price, trade_date
             FROM tw_warrant_trade
             WHERE warrant_code = ANY(%s)
               AND trade_date < %s::date
+              AND trade_date >= %s::date - INTERVAL '10 days'
               AND close_price IS NOT NULL
             ORDER BY warrant_code, trade_date DESC
             """,
-            (twse_codes, date_str),
+            (need_twse, date_str, date_str),
         )
         for row in cur.fetchall() or []:
             prev_map[(row.get('warrant_code'), 'TWSE')] = _warrant_row_num(row.get('close_price'))
-    if tpex_codes:
+    if need_tpex:
         cur.execute(
             """
-            SELECT DISTINCT ON (warrant_code) warrant_code, close_price
+            SELECT DISTINCT ON (warrant_code) warrant_code, close_price, trade_date
             FROM tpex_warrant_daily_quotes
             WHERE warrant_code = ANY(%s)
               AND trade_date < %s::date
+              AND trade_date >= %s::date - INTERVAL '10 days'
               AND close_price IS NOT NULL
             ORDER BY warrant_code, trade_date DESC
             """,
-            (tpex_codes, date_str),
+            (need_tpex, date_str, date_str),
         )
         for row in cur.fetchall() or []:
             prev_map[(row.get('warrant_code'), 'TPEX')] = _warrant_row_num(row.get('close_price'))
     for row in rows_raw:
+        if _warrant_row_num(row.get('price_change')) is not None:
+            continue
         code = row.get('warrant_code')
         market = str(row.get('market') or 'TWSE').upper()
         close = _warrant_row_num(row.get('close_price'))
@@ -10649,54 +10670,66 @@ def warrants_portal_master_search():
                 or change_pct_max is not None
             )
 
+            # 優先官方 price_change；僅近 10 日內有昨收才用收盤差推算。
             px_join_sql = f"""
-                SELECT m.*,
-                       COALESCE(twpx.close_price, tppx.close_price) AS close_price,
-                       COALESCE(twpx.trade_date, tppx.trade_date) AS _px_trade_date,
-                       COALESCE(twpx.turnover, tppx.trade_value) AS turnover,
-                       COALESCE(twpx.volume, tppx.trade_volume) AS volume,
-                       CASE
-                           WHEN COALESCE(twpx.close_price, tppx.close_price) IS NOT NULL
-                            AND COALESCE(twpx.prev_close, tppx.prev_close) IS NOT NULL
-                           THEN COALESCE(twpx.close_price, tppx.close_price)
-                                - COALESCE(twpx.prev_close, tppx.prev_close)
-                       END AS price_change,
-                       CASE
-                           WHEN COALESCE(twpx.prev_close, tppx.prev_close) IS NOT NULL
-                            AND COALESCE(twpx.prev_close, tppx.prev_close) <> 0
-                            AND COALESCE(twpx.close_price, tppx.close_price) IS NOT NULL
-                           THEN (
-                               COALESCE(twpx.close_price, tppx.close_price)
-                               - COALESCE(twpx.prev_close, tppx.prev_close)
-                           ) / COALESCE(twpx.prev_close, tppx.prev_close) * 100.0
-                       END AS change_pct
-                FROM ({base}) m
-                LEFT JOIN (
-                    SELECT warrant_code, trade_date, close_price, turnover, volume, prev_close
-                    FROM (
-                        SELECT
-                            warrant_code, trade_date, close_price, turnover, volume,
-                            LAG(close_price) OVER (PARTITION BY warrant_code ORDER BY trade_date) AS prev_close,
-                            ROW_NUMBER() OVER (PARTITION BY warrant_code ORDER BY trade_date DESC) AS rn
-                        FROM tw_warrant_trade
-                        WHERE close_price IS NOT NULL
-                          AND trade_date >= CURRENT_DATE - INTERVAL '45 days'
-                    ) tw_hist
-                    WHERE rn = 1
-                ) twpx ON twpx.warrant_code = m.warrant_code
-                LEFT JOIN (
-                    SELECT warrant_code, trade_date, close_price, trade_value, trade_volume, prev_close
-                    FROM (
-                        SELECT
-                            warrant_code, trade_date, close_price, trade_value, trade_volume,
-                            LAG(close_price) OVER (PARTITION BY warrant_code ORDER BY trade_date) AS prev_close,
-                            ROW_NUMBER() OVER (PARTITION BY warrant_code ORDER BY trade_date DESC) AS rn
-                        FROM tpex_warrant_daily_quotes
-                        WHERE close_price IS NOT NULL
-                          AND trade_date >= CURRENT_DATE - INTERVAL '45 days'
-                    ) tp_hist
-                    WHERE rn = 1
-                ) tppx ON tppx.warrant_code = m.warrant_code
+                SELECT
+                    x.*,
+                    CASE
+                        WHEN x.price_change IS NOT NULL
+                         AND x.close_price IS NOT NULL
+                         AND (x.close_price - x.price_change) <> 0
+                        THEN x.price_change / (x.close_price - x.price_change) * 100.0
+                    END AS change_pct
+                FROM (
+                    SELECT m.*,
+                           COALESCE(twpx.close_price, tppx.close_price) AS close_price,
+                           COALESCE(twpx.trade_date, tppx.trade_date) AS _px_trade_date,
+                           COALESCE(twpx.turnover, tppx.trade_value) AS turnover,
+                           COALESCE(twpx.volume, tppx.trade_volume) AS volume,
+                           COALESCE(
+                               twpx.price_change,
+                               tppx.price_change,
+                               CASE
+                                   WHEN COALESCE(twpx.close_price, tppx.close_price) IS NOT NULL
+                                    AND COALESCE(twpx.prev_close, tppx.prev_close) IS NOT NULL
+                                    AND COALESCE(twpx.prev_trade_date, tppx.prev_trade_date)
+                                        >= COALESCE(twpx.trade_date, tppx.trade_date) - INTERVAL '10 days'
+                                   THEN COALESCE(twpx.close_price, tppx.close_price)
+                                        - COALESCE(twpx.prev_close, tppx.prev_close)
+                               END
+                           ) AS price_change
+                    FROM ({base}) m
+                    LEFT JOIN (
+                        SELECT warrant_code, trade_date, close_price, turnover, volume,
+                               price_change, prev_close, prev_trade_date
+                        FROM (
+                            SELECT
+                                warrant_code, trade_date, close_price, turnover, volume, price_change,
+                                LAG(close_price) OVER (PARTITION BY warrant_code ORDER BY trade_date) AS prev_close,
+                                LAG(trade_date) OVER (PARTITION BY warrant_code ORDER BY trade_date) AS prev_trade_date,
+                                ROW_NUMBER() OVER (PARTITION BY warrant_code ORDER BY trade_date DESC) AS rn
+                            FROM tw_warrant_trade
+                            WHERE close_price IS NOT NULL
+                              AND trade_date >= CURRENT_DATE - INTERVAL '45 days'
+                        ) tw_hist
+                        WHERE rn = 1
+                    ) twpx ON twpx.warrant_code = m.warrant_code
+                    LEFT JOIN (
+                        SELECT warrant_code, trade_date, close_price, trade_value, trade_volume,
+                               price_change, prev_close, prev_trade_date
+                        FROM (
+                            SELECT
+                                warrant_code, trade_date, close_price, trade_value, trade_volume, price_change,
+                                LAG(close_price) OVER (PARTITION BY warrant_code ORDER BY trade_date) AS prev_close,
+                                LAG(trade_date) OVER (PARTITION BY warrant_code ORDER BY trade_date) AS prev_trade_date,
+                                ROW_NUMBER() OVER (PARTITION BY warrant_code ORDER BY trade_date DESC) AS rn
+                            FROM tpex_warrant_daily_quotes
+                            WHERE close_price IS NOT NULL
+                              AND trade_date >= CURRENT_DATE - INTERVAL '45 days'
+                        ) tp_hist
+                        WHERE rn = 1
+                    ) tppx ON tppx.warrant_code = m.warrant_code
+                ) x
             """
 
             outer_where = []
