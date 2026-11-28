@@ -1,0 +1,112 @@
+name: Import latest warrants daily
+
+# 權證每日最新成交：上市 MI_INDEX + 上櫃 OpenAPI（自 twse-warrant-volume-radar 遷入）
+on:
+  schedule:
+    # GitHub cron 常延遲數小時，故收盤後跑一次、傍晚再備援一次。
+    - cron: '0 7 * * 1-5'   # UTC 07:00 = 台灣平日 15:00（收盤後）
+    - cron: '0 10 * * 1-5'  # UTC 10:00 = 台灣平日 18:00（備援）
+  workflow_dispatch:
+    inputs:
+      date:
+        description: '指定上市交易日 YYYY-MM-DD（空白＝自動找最新）'
+        required: false
+        default: ''
+
+concurrency:
+  group: import-latest-warrants
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Taipei
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  import-latest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Resolve heartbeat slot
+        id: heartbeat
+        shell: bash
+        run: |
+          SLOT=manual
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            case "${{ github.event.schedule }}" in
+              "0 7 * * 1-5") SLOT=primary ;;
+              "0 10 * * 1-5") SLOT=catchup ;;
+            esac
+          fi
+          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
+
+      - name: Report heartbeat started
+        env:
+          MONITOR_API_URL: ${{ secrets.MONITOR_API_URL }}
+          ETL_REPORT_SECRET: ${{ secrets.ETL_REPORT_SECRET }}
+          HEARTBEAT_SLOT: ${{ steps.heartbeat.outputs.slot }}
+        run: python3 scripts/report_etl_heartbeat.py --status started --workflow import-latest-warrants --slot "$HEARTBEAT_SLOT"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install psycopg2-binary requests
+
+      - name: Import latest warrants
+        id: import
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NEON_DATABASE_URL:-}" ]; then
+            echo "::error::NEON_DATABASE_URL is not configured"
+            exit 1
+          fi
+          ARGS=()
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.date }}" ]; then
+            ARGS+=(--date "${{ github.event.inputs.date }}")
+          fi
+          echo "python scripts/import_latest_warrants.py ${ARGS[*]:-}"
+          python scripts/import_latest_warrants.py ${ARGS[@]+"${ARGS[@]}"}
+          TRADE_DATE=$(grep '^trade_date=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2- || true)
+          IMPORTED=$(grep '^imported_count=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2- || true)
+          TPEX_DATE=$(grep '^tpex_trade_date=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2- || true)
+          {
+            echo "## Import latest warrants"
+            echo "- **Success**: true"
+            echo "- **TWSE trade date**: ${TRADE_DATE:-unknown}"
+            echo "- **Imported**: ${IMPORTED:-0}"
+            echo "- **TPEX date**: ${TPEX_DATE:-—}"
+            echo "- **Slot**: ${{ steps.heartbeat.outputs.slot }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "${TRADE_DATE:-}" ]; then
+            echo "::error::Warrant import did not return tradeDate"
+            exit 1
+          fi
+
+      - name: Report heartbeat final
+        if: always()
+        env:
+          MONITOR_API_URL: ${{ secrets.MONITOR_API_URL }}
+          ETL_REPORT_SECRET: ${{ secrets.ETL_REPORT_SECRET }}
+          HEARTBEAT_SLOT: ${{ steps.heartbeat.outputs.slot }}
+          HEARTBEAT_STATUS: ${{ job.status }}
+          DATA_AS_OF: ${{ steps.import.outputs.trade_date }}
+          ROWS: ${{ steps.import.outputs.imported_count }}
+        run: |
+          STATUS="$HEARTBEAT_STATUS"
+          if [ "$STATUS" = "success" ]; then STATUS=success
+          elif [ "$STATUS" = "cancelled" ]; then STATUS=cancelled
+          else STATUS=failure
+          fi
+          python3 scripts/report_etl_heartbeat.py --status "$STATUS" --workflow import-latest-warrants --slot "$HEARTBEAT_SLOT" --data-as-of "$DATA_AS_OF" --rows "$ROWS"

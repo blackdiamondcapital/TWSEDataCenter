@@ -41,6 +41,7 @@ def main() -> int:
         "bwibbu-margin-daily": "dc-bwibbu-margin",
         "board-financials-fetch": "dc-board-financials",
         "quarterly-statements-fetch": "dc-quarterly-statements",
+        "import-latest-warrants": "dc-warrants-daily",
     }
     normalized_workflow = args.workflow.removesuffix(".yml")
     if normalized_workflow == "monthly-revenue-fetch":
