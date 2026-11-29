@@ -1,0 +1,55 @@
+name: Import warrant master weekly
+
+# 權證主檔（上市 OpenAPI + 上櫃）：補新發行認購／認售；日成交排程不會更新主檔。
+on:
+  schedule:
+    # 台灣週一 06:30（新掛牌後補進主檔）
+    - cron: '30 22 * * 0'
+  workflow_dispatch:
+
+concurrency:
+  group: import-warrant-master
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Taipei
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  import-master:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Import TWSE warrant master
+        run: |
+          set -euo pipefail
+          BASE="${WARRANT_API_BASE:-https://twse-data-center.vercel.app}"
+          echo "POST $BASE/api/warrants/twse/import-master"
+          curl -fsS -X POST "$BASE/api/warrants/twse/import-master" \
+            --max-time 300 \
+            -H 'Content-Type: application/json' \
+            -o twse-master.json
+          python3 - <<'PY'
+          import json, sys
+          data = json.load(open('twse-master.json', encoding='utf-8'))
+          print(data)
+          if not data.get('success'):
+              sys.exit(1)
+          PY
+
+      - name: Import TPEX warrant master
+        run: |
+          set -euo pipefail
+          BASE="${WARRANT_API_BASE:-https://twse-data-center.vercel.app}"
+          echo "POST $BASE/api/warrants/tpex/import-master"
+          curl -fsS -X POST "$BASE/api/warrants/tpex/import-master" \
+            --max-time 300 \
+            -H 'Content-Type: application/json' \
+            -o tpex-master.json
+          python3 - <<'PY'
+          import json, sys
+          data = json.load(open('tpex-master.json', encoding='utf-8'))
+          print(data)
+          if not data.get('success'):
+              sys.exit(1)
+          PY
