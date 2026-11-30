@@ -77,7 +77,22 @@ jobs:
             ARGS+=(--date "${{ github.event.inputs.date }}")
           fi
           echo "python scripts/import_latest_warrants.py ${ARGS[*]:-}"
-          python scripts/import_latest_warrants.py ${ARGS[@]+"${ARGS[@]}"}
+          ok=0
+          for attempt in 1 2 3; do
+            echo "import attempt ${attempt}/3"
+            if python scripts/import_latest_warrants.py ${ARGS[@]+"${ARGS[@]}"}; then
+              ok=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::import attempt ${attempt} failed; retry in 90s"
+              sleep 90
+            fi
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::import latest warrants failed after 3 attempts"
+            exit 1
+          fi
           TRADE_DATE=$(grep '^trade_date=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2- || true)
           IMPORTED=$(grep '^imported_count=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2- || true)
           TPEX_DATE=$(grep '^tpex_trade_date=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2- || true)

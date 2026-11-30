@@ -17,8 +17,51 @@ from typing import Any
 import psycopg2
 import requests
 from psycopg2.extras import execute_values
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 UA = {"User-Agent": "Mozilla/5.0 (compatible; QuantGemsWarrantBackfill/1.0)"}
+TWSE_HTTP_TIMEOUT = (45, 240)  # (connect, read) — MI_INDEX 常 >2 分鐘
+_HTTP_SESSION: requests.Session | None = None
+
+
+def http_session() -> requests.Session:
+    global _HTTP_SESSION
+    if _HTTP_SESSION is not None:
+        return _HTTP_SESSION
+    sess = requests.Session()
+    sess.headers.update(UA)
+    retry = Retry(
+        total=4,
+        connect=4,
+        read=4,
+        backoff_factor=2,
+        status_forcelist=(502, 503, 504),
+        allowed_methods=frozenset(["GET"]),
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=4)
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+    _HTTP_SESSION = sess
+    return sess
+
+
+def http_get_with_retries(url: str, *, attempts: int = 5) -> requests.Response:
+    sess = http_session()
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return sess.get(url, timeout=TWSE_HTTP_TIMEOUT)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+            last_exc = exc
+            wait = min(90, 2**attempt)
+            print(
+                f"::warning::HTTP GET retry {attempt}/{attempts} {url}: {exc}; sleep {wait}s",
+                flush=True,
+            )
+            time.sleep(wait)
+    raise RuntimeError(f"HTTP GET failed after {attempts} tries: {url}") from last_exc
 
 
 def parse_num(val: Any) -> float | None:
@@ -69,7 +112,7 @@ def fetch_mi_index(trade_date: date) -> dict[str, dict] | None:
         "https://www.twse.com.tw/exchangeReport/MI_INDEX"
         f"?response=json&date={ymd}&type=ALL"
     )
-    resp = requests.get(url, timeout=120, headers=UA)
+    resp = http_get_with_retries(url)
     if resp.status_code != 200:
         raise RuntimeError(f"MI_INDEX HTTP {resp.status_code} for {ymd}")
     payload = resp.json()

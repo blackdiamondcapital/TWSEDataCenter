@@ -19,15 +19,13 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import psycopg2
-import requests
 from psycopg2.extras import execute_values
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from backfill_warrants_range import fetch_mi_index, upsert_day  # noqa: E402
+from backfill_warrants_range import fetch_mi_index, http_get_with_retries, upsert_day  # noqa: E402
 
-UA = {"User-Agent": "Mozilla/5.0 (compatible; QuantGemsWarrantImport/1.0)"}
 TPEX_OPENAPI = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_daily_quts"
 
 
@@ -111,18 +109,25 @@ def _to_int_or_none(val: Any) -> int | None:
 
 def find_latest_mi_index(max_back_days: int = 10) -> tuple[date, dict[str, dict]]:
     today = date.today()
+    errors: list[str] = []
     for i in range(max_back_days + 1):
         d = today - timedelta(days=i)
         if d.weekday() >= 5:
             continue
-        quotes = fetch_mi_index(d)
+        try:
+            quotes = fetch_mi_index(d)
+        except Exception as exc:
+            errors.append(f"{d}: {exc}")
+            print(f"::warning::MI_INDEX skip {d}: {exc}", flush=True)
+            continue
         if quotes:
             return d, quotes
-    raise RuntimeError(f"近 {max_back_days} 日找不到有資料的 MI_INDEX")
+    detail = "; ".join(errors[-5:]) if errors else "no attempts"
+    raise RuntimeError(f"近 {max_back_days} 日找不到有資料的 MI_INDEX（{detail}）")
 
 
 def fetch_tpex_openapi() -> list[dict]:
-    resp = requests.get(TPEX_OPENAPI, timeout=120, headers=UA)
+    resp = http_get_with_retries(TPEX_OPENAPI)
     if resp.status_code != 200:
         raise RuntimeError(f"TPEX openapi HTTP {resp.status_code}")
     data = resp.json()
