@@ -61,8 +61,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install psycopg2-binary requests
 
-      - name: Import latest warrants
-        id: import
+      - name: Import latest warrants (Neon direct)
+        id: import_neon
+        continue-on-error: true
         env:
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
@@ -108,6 +109,62 @@ jobs:
             echo "::error::Warrant import did not return tradeDate"
             exit 1
           fi
+          echo "trade_date=${TRADE_DATE}" >> "$GITHUB_OUTPUT"
+          echo "imported_count=${IMPORTED:-0}" >> "$GITHUB_OUTPUT"
+
+      - name: Import latest warrants (DataCenter API fallback)
+        id: import_api
+        if: steps.import_neon.outcome == 'failure'
+        env:
+          ADMIN_API_TOKEN: ${{ secrets.ADMIN_API_TOKEN }}
+          BACKEND_IMPORT_TOKEN: ${{ secrets.BACKEND_IMPORT_TOKEN }}
+          WARRANT_API_BASE: ${{ secrets.WARRANT_API_BASE }}
+        run: |
+          set -euo pipefail
+          TOKEN="${ADMIN_API_TOKEN:-${BACKEND_IMPORT_TOKEN:-}}"
+          if [ -z "$TOKEN" ]; then
+            echo "::error::ADMIN_API_TOKEN / BACKEND_IMPORT_TOKEN 未設定，無法走 API 備援"
+            exit 1
+          fi
+          BASE="${WARRANT_API_BASE:-https://twse-data-center.vercel.app}"
+          URL="$BASE/api/warrants/import-latest"
+          DATE_INPUT="${{ github.event.inputs.date }}"
+          CURL_ARGS=(-sS -X POST "$URL" --max-time 600 --retry 2 --retry-all-errors
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json"
+            -o import.json -w "%{http_code}")
+          if [ -n "$DATE_INPUT" ]; then
+            CURL_ARGS+=(--data "{\"date\":\"$DATE_INPUT\"}")
+          fi
+          echo "POST $URL (API fallback)"
+          HTTP_CODE=$(curl "${CURL_ARGS[@]}")
+          cat import.json || true
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::API fallback HTTP $HTTP_CODE"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, os, sys
+          data = json.load(open("import.json", encoding="utf-8"))
+          if not data.get("success"):
+              sys.exit(1)
+          td = data.get("tradeDate") or data.get("trade_date") or ""
+          if not td:
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"trade_date={td}\n")
+              f.write(f"imported_count={data.get('importedCount', data.get('imported_count', 0))}\n")
+          PY
+
+      - name: Verify import succeeded
+        id: import
+        if: always()
+        run: |
+          if [ "${{ steps.import_neon.outcome }}" = "success" ] || [ "${{ steps.import_api.outcome }}" = "success" ]; then
+            echo "Import path: $([ "${{ steps.import_neon.outcome }}" = "success" ] && echo neon || echo api)"
+            exit 0
+          fi
+          echo "::error::Neon direct 與 API 備援皆失敗"
+          exit 1
 
       - name: Report heartbeat final
         if: always()
@@ -116,8 +173,8 @@ jobs:
           ETL_REPORT_SECRET: ${{ secrets.ETL_REPORT_SECRET }}
           HEARTBEAT_SLOT: ${{ steps.heartbeat.outputs.slot }}
           HEARTBEAT_STATUS: ${{ job.status }}
-          DATA_AS_OF: ${{ steps.import.outputs.trade_date }}
-          ROWS: ${{ steps.import.outputs.imported_count }}
+          DATA_AS_OF: ${{ steps.import_neon.outputs.trade_date || steps.import_api.outputs.trade_date }}
+          ROWS: ${{ steps.import_neon.outputs.imported_count || steps.import_api.outputs.imported_count }}
         run: |
           STATUS="$HEARTBEAT_STATUS"
           if [ "$STATUS" = "success" ]; then STATUS=success

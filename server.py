@@ -8640,9 +8640,23 @@ def _is_warrant_like_name(name: str | None) -> bool:
 
 def _fetch_twse_mi_index_payload(trade_date_obj: date) -> dict | None:
     """抓取 MI_INDEX JSON；非交易日／無資料回傳 None。"""
+    import time as _time
+
     ymd = trade_date_obj.strftime('%Y%m%d')
     url = f'https://www.twse.com.tw/exchangeReport/MI_INDEX?response=json&date={ymd}&type=ALL'
-    resp = requests.get(url, timeout=120, headers={'User-Agent': 'Mozilla/5.0'})
+    headers = {'User-Agent': 'Mozilla/5.0 (compatible; TWSEDataCenter/1.0)'}
+    last_exc = None
+    for attempt in range(1, 6):
+        try:
+            resp = requests.get(url, timeout=(45, 300), headers=headers)
+            break
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+            last_exc = exc
+            wait = min(90, 2**attempt)
+            logger.warning('MI_INDEX %s attempt %s/5 failed: %s; retry in %ss', ymd, attempt, exc, wait)
+            _time.sleep(wait)
+    else:
+        raise RuntimeError(f'MI_INDEX fetch failed for {ymd}: {last_exc}') from last_exc
     if resp.status_code != 200:
         raise RuntimeError(f'MI_INDEX HTTP {resp.status_code}')
     payload = resp.json()
