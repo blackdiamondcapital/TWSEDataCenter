@@ -3,8 +3,9 @@ name: Import latest warrants daily
 # 權證每日最新成交：上市 MI_INDEX + 上櫃 OpenAPI（自 twse-warrant-volume-radar 遷入）
 on:
   schedule:
-    # 僅保留平日 18:00（GitHub cron 常延遲；準時由 Cloud Scheduler TWSE_warrants_catchup_cron 觸發 workflow_dispatch）
+    # GitHub cron 常延遲；準時由 Cloud Scheduler TWSE_warrants_cron／TWSE_warrants_catchup_cron 觸發 workflow_dispatch
     - cron: '0 10 * * 1-5'  # UTC 10:00 = 台灣平日 18:00
+    - cron: '0 12 * * 1-5'  # UTC 12:00 = 台灣平日 20:00
   workflow_dispatch:
     inputs:
       date:
@@ -35,7 +36,8 @@ jobs:
           SLOT=manual
           if [ "${{ github.event_name }}" = "schedule" ]; then
             case "${{ github.event.schedule }}" in
-              "0 10 * * 1-5") SLOT=catchup ;;
+              "0 10 * * 1-5") SLOT=primary ;;
+              "0 12 * * 1-5") SLOT=catchup ;;
             esac
           fi
           echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
