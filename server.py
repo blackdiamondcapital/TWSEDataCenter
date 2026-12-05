@@ -11498,6 +11498,19 @@ def warrants_portal_master_detail(code: str):
         return jsonify({'success': False, 'error': str(e)}), 500
 
 
+_WARRANT_RETURN_LAG = {
+    'daily': 1,
+    'day': 1,
+    'd': 1,
+    'weekly': 5,
+    'week': 5,
+    'w': 5,
+    'monthly': 21,
+    'month': 21,
+    'm': 21,
+}
+
+
 @app.route('/api/warrants/rankings', methods=['GET', 'POST'])
 @app.route('/api/warrants/rankings/<kind>', methods=['GET', 'POST'])
 def warrants_rankings(kind: str | None = None):
@@ -11505,6 +11518,7 @@ def warrants_rankings(kind: str | None = None):
 
     建議用 POST JSON：{ wtype: call|put, market, metric, date, limit }
     相容 GET query：wtype / warrantType
+    若帶 period=daily|weekly|monthly 或 metric=returns，改走報酬排行。
     """
     try:
         body = request.get_json(silent=True) or {}
@@ -11517,6 +11531,12 @@ def warrants_rankings(kind: str | None = None):
             return default
 
         metric_raw = str(pick('metric', default='turnover') or 'turnover').strip().lower()
+        period_raw = str(pick('period', default='') or '').strip().lower()
+        if (
+            metric_raw in {'return', 'returns', 'change', 'change_pct', 'pct'}
+            or period_raw in _WARRANT_RETURN_LAG
+        ):
+            return warrants_returns()
         metric = 'volume' if metric_raw == 'volume' else 'turnover'
         market = str(pick('market', default='both') or 'both').strip().lower()
         raw = str(
@@ -11867,20 +11887,6 @@ def warrants_rankings(kind: str | None = None):
     except Exception as e:
         logger.exception('權證 rankings 失敗')
         return jsonify({'success': False, 'error': str(e)}), 500
-
-
-_WARRANT_RETURN_LAG = {
-    'daily': 1,
-    'day': 1,
-    'd': 1,
-    'weekly': 5,
-    'week': 5,
-    'w': 5,
-    'monthly': 21,
-    'month': 21,
-    'm': 21,
-}
-
 
 
 @app.route('/api/warrants/underlying-rankings', methods=['GET', 'POST'])
