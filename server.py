@@ -10829,14 +10829,27 @@ def warrants_portal_master_search():
                     GROUP BY warrant_code
                 ) av ON av.warrant_code = y.warrant_code
                 LEFT JOIN (
-                    SELECT DISTINCT ON (symbol)
-                        symbol,
+                    SELECT DISTINCT ON (sym_norm)
+                        sym_norm,
                         close_price AS underlying_close
-                    FROM tw_stock_prices
-                    WHERE close_price IS NOT NULL
-                      AND date >= CURRENT_DATE - INTERVAL '21 days'
-                    ORDER BY symbol, date DESC
-                ) u ON u.symbol = y.underlying_code
+                    FROM (
+                        SELECT
+                            REPLACE(REPLACE(REPLACE(UPPER(symbol), '.TW', ''), '.TWO', ''), '.TAI', '') AS sym_norm,
+                            close_price,
+                            date
+                        FROM tw_stock_prices
+                        WHERE close_price IS NOT NULL
+                          AND date >= CURRENT_DATE - INTERVAL '21 days'
+                    ) spx
+                    WHERE sym_norm <> ''
+                    ORDER BY sym_norm, date DESC
+                ) u ON u.sym_norm = REPLACE(
+                    REPLACE(
+                        REPLACE(UPPER(COALESCE(y.underlying_code, '')), '.TW', ''),
+                        '.TWO', ''
+                    ),
+                    '.TAI', ''
+                )
                 '''
 
             outer_where = []
