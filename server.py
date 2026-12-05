@@ -12340,6 +12340,7 @@ def warrants_underlying_children(underlying_code: str):
 
 
 @app.route('/api/warrants/returns', methods=['GET', 'POST'])
+@app.route('/api/warrants/period-returns', methods=['GET', 'POST'])
 def warrants_returns():
     """權證報酬排行：日／週／月（以交易日根數 1／5／21 計算漲跌幅）。"""
     try:
