@@ -10692,6 +10692,25 @@ def warrants_portal_master_search():
             else:
                 order_sql = f'ORDER BY expiry_date {direction} {nulls}, warrant_code ASC'
 
+            _y_und_norm = (
+                "REPLACE(REPLACE(REPLACE(UPPER(COALESCE(y.underlying_code, '')), '.TW', ''), '.TWO', ''), '.TAI', '')"
+            )
+            _portal_underlying_close_sql = (
+                "COALESCE("
+                "u.underlying_close, "
+                "(SELECT sp.close_price FROM tw_stock_prices sp "
+                "WHERE REPLACE(REPLACE(REPLACE(UPPER(sp.symbol), '.TW', ''), '.TWO', ''), '.TAI', '') = "
+                + _y_und_norm
+                + " AND sp.close_price IS NOT NULL "
+                "AND sp.date >= CURRENT_DATE - INTERVAL '21 days' "
+                "ORDER BY sp.date DESC LIMIT 1), "
+                "(SELECT tq.underlying_close_price FROM tpex_warrant_daily_quotes tq "
+                "WHERE tq.warrant_code = y.warrant_code "
+                "AND tq.underlying_close_price IS NOT NULL "
+                "ORDER BY tq.trade_date DESC LIMIT 1)"
+                ")"
+            )
+
             need_metrics = (
                 sort in ('avg_volume', 'nominal_leverage', 'moneyness_pct')
                 or avg_volume_min is not None
@@ -10780,25 +10799,25 @@ def warrants_portal_master_search():
                 SELECT
                     y.*,
                     av.avg_volume_5,
-                    u.underlying_close,
+                    {_portal_underlying_close_sql} AS underlying_close,
                     CASE
                         WHEN y.latest_exercise_price IS NULL
                           OR y.latest_exercise_price = 0
-                          OR u.underlying_close IS NULL
+                          OR {_portal_underlying_close_sql} IS NULL
                         THEN NULL
                         WHEN y.warrant_type = '認售'
-                        THEN (y.latest_exercise_price - u.underlying_close)
+                        THEN (y.latest_exercise_price - {_portal_underlying_close_sql})
                              / y.latest_exercise_price * 100.0
-                        ELSE (u.underlying_close - y.latest_exercise_price)
+                        ELSE ({_portal_underlying_close_sql} - y.latest_exercise_price)
                              / y.latest_exercise_price * 100.0
                     END AS moneyness_pct,
                     CASE
                         WHEN y.close_price IS NULL
                           OR y.close_price = 0
-                          OR u.underlying_close IS NULL
+                          OR {_portal_underlying_close_sql} IS NULL
                           OR y.latest_exercise_ratio IS NULL
                         THEN NULL
-                        ELSE u.underlying_close * y.latest_exercise_ratio / y.close_price
+                        ELSE {_portal_underlying_close_sql} * y.latest_exercise_ratio / y.close_price
                     END AS nominal_leverage
                 FROM ({px_join_sql}) y
                 LEFT JOIN (
