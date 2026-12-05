@@ -10508,6 +10508,14 @@ def warrants_portal_master_search():
         issuance_max = _portal_opt_float('issuanceMax')
         change_pct_min = _portal_opt_float('changePctMin')
         change_pct_max = _portal_opt_float('changePctMax')
+        avg_volume_min = _portal_opt_float('avgVolumeMin')
+        avg_volume_max = _portal_opt_float('avgVolumeMax')
+        avg_volume_days = _portal_opt_int('avgVolumeDays') or 5
+        avg_volume_days = max(1, min(20, int(avg_volume_days)))
+        moneyness_min = _portal_opt_float('moneynessMin')
+        moneyness_max = _portal_opt_float('moneynessMax')
+        gearing_min = _portal_opt_float('gearingMin')
+        gearing_max = _portal_opt_float('gearingMax')
         sort = (
             request.args.get('sort')
             or request.args.get('sortBy')
@@ -10517,6 +10525,12 @@ def warrants_portal_master_search():
             sort = 'change_pct'
         if sort in ('change', 'chg'):
             sort = 'price_change'
+        if sort in ('avg_volume', 'avgvolume', 'vol5', 'avg_vol'):
+            sort = 'avg_volume'
+        if sort in ('gearing', 'nominal_leverage', 'leverage'):
+            sort = 'nominal_leverage'
+        if sort in ('moneyness', 'moneyness_pct'):
+            sort = 'moneyness_pct'
         sort_dir = (request.args.get('sortDir') or request.args.get('order') or 'asc').strip().lower()
         if sort_dir not in ('asc', 'desc'):
             sort_dir = 'asc'
@@ -10669,11 +10683,27 @@ def warrants_portal_master_search():
                 order_sql = f'ORDER BY price_change {direction} {nulls}, warrant_code ASC'
             elif sort == 'change_pct':
                 order_sql = f'ORDER BY change_pct {direction} {nulls}, warrant_code ASC'
+            elif sort == 'avg_volume':
+                order_sql = f'ORDER BY avg_volume_5 {direction} {nulls}, warrant_code ASC'
+            elif sort == 'nominal_leverage':
+                order_sql = f'ORDER BY nominal_leverage {direction} {nulls}, warrant_code ASC'
+            elif sort == 'moneyness_pct':
+                order_sql = f'ORDER BY moneyness_pct {direction} {nulls}, warrant_code ASC'
             else:
                 order_sql = f'ORDER BY expiry_date {direction} {nulls}, warrant_code ASC'
 
+            need_metrics = (
+                sort in ('avg_volume', 'nominal_leverage', 'moneyness_pct')
+                or avg_volume_min is not None
+                or avg_volume_max is not None
+                or moneyness_min is not None
+                or moneyness_max is not None
+                or gearing_min is not None
+                or gearing_max is not None
+            )
             need_px = (
-                sort in ('close', 'volume', 'turnover', 'price_change', 'change', 'change_pct')
+                need_metrics
+                or sort in ('close', 'volume', 'turnover', 'price_change', 'change', 'change_pct')
                 or close_min is not None
                 or close_max is not None
                 or volume_min is not None
@@ -10745,6 +10775,69 @@ def warrants_portal_master_search():
                     ) tppx ON tppx.warrant_code = m.warrant_code
                 ) x
             """
+            if need_metrics:
+                px_join_sql = f'''
+                SELECT
+                    y.*,
+                    av.avg_volume_5,
+                    u.underlying_close,
+                    CASE
+                        WHEN y.latest_exercise_price IS NULL
+                          OR y.latest_exercise_price = 0
+                          OR u.underlying_close IS NULL
+                        THEN NULL
+                        WHEN y.warrant_type = '認售'
+                        THEN (y.latest_exercise_price - u.underlying_close)
+                             / y.latest_exercise_price * 100.0
+                        ELSE (u.underlying_close - y.latest_exercise_price)
+                             / y.latest_exercise_price * 100.0
+                    END AS moneyness_pct,
+                    CASE
+                        WHEN y.close_price IS NULL
+                          OR y.close_price = 0
+                          OR u.underlying_close IS NULL
+                          OR y.latest_exercise_ratio IS NULL
+                        THEN NULL
+                        ELSE u.underlying_close * y.latest_exercise_ratio / y.close_price
+                    END AS nominal_leverage
+                FROM ({px_join_sql}) y
+                LEFT JOIN (
+                    SELECT warrant_code, AVG(vol)::float AS avg_volume_5
+                    FROM (
+                        SELECT warrant_code, vol, rn FROM (
+                            SELECT
+                                warrant_code,
+                                volume::numeric AS vol,
+                                ROW_NUMBER() OVER (PARTITION BY warrant_code ORDER BY trade_date DESC) AS rn
+                            FROM tw_warrant_trade
+                            WHERE volume IS NOT NULL
+                              AND trade_date >= CURRENT_DATE - INTERVAL '40 days'
+                        ) twv
+                        WHERE rn <= {avg_volume_days}
+                        UNION ALL
+                        SELECT warrant_code, vol, rn FROM (
+                            SELECT
+                                warrant_code,
+                                trade_volume::numeric AS vol,
+                                ROW_NUMBER() OVER (PARTITION BY warrant_code ORDER BY trade_date DESC) AS rn
+                            FROM tpex_warrant_daily_quotes
+                            WHERE trade_volume IS NOT NULL
+                              AND trade_date >= CURRENT_DATE - INTERVAL '40 days'
+                        ) tpv
+                        WHERE rn <= {avg_volume_days}
+                    ) z
+                    GROUP BY warrant_code
+                ) av ON av.warrant_code = y.warrant_code
+                LEFT JOIN (
+                    SELECT DISTINCT ON (symbol)
+                        symbol,
+                        close_price AS underlying_close
+                    FROM tw_stock_prices
+                    WHERE close_price IS NOT NULL
+                      AND date >= CURRENT_DATE - INTERVAL '21 days'
+                    ORDER BY symbol, date DESC
+                ) u ON u.symbol = y.underlying_code
+                '''
 
             outer_where = []
             outer_params: list = []
@@ -10772,6 +10865,24 @@ def warrants_portal_master_search():
             if change_pct_max is not None:
                 outer_where.append('change_pct <= %s')
                 outer_params.append(change_pct_max)
+            if avg_volume_min is not None:
+                outer_where.append('avg_volume_5 >= %s')
+                outer_params.append(avg_volume_min)
+            if avg_volume_max is not None:
+                outer_where.append('avg_volume_5 <= %s')
+                outer_params.append(avg_volume_max)
+            if moneyness_min is not None:
+                outer_where.append('moneyness_pct >= %s')
+                outer_params.append(moneyness_min)
+            if moneyness_max is not None:
+                outer_where.append('moneyness_pct <= %s')
+                outer_params.append(moneyness_max)
+            if gearing_min is not None:
+                outer_where.append('nominal_leverage >= %s')
+                outer_params.append(gearing_min)
+            if gearing_max is not None:
+                outer_where.append('nominal_leverage <= %s')
+                outer_params.append(gearing_max)
             outer_where_sql = (' WHERE ' + ' AND '.join(outer_where)) if outer_where else ''
 
             if need_px:
@@ -10889,6 +11000,10 @@ def warrants_portal_master_search():
                 'volume': px.get('volume'),
                 'price_change': px.get('price_change'),
                 'change_pct': px.get('change_pct'),
+                'avg_volume_5': _warrant_row_num(row.get('avg_volume_5')),
+                'underlying_close': _warrant_row_num(row.get('underlying_close')),
+                'moneyness_pct': _warrant_row_num(row.get('moneyness_pct')),
+                'nominal_leverage': _warrant_row_num(row.get('nominal_leverage')),
             })
 
         return jsonify({
@@ -10922,6 +11037,13 @@ def warrants_portal_master_search():
                 'issuanceMax': issuance_max,
                 'changePctMin': change_pct_min,
                 'changePctMax': change_pct_max,
+                'avgVolumeMin': avg_volume_min,
+                'avgVolumeMax': avg_volume_max,
+                'avgVolumeDays': avg_volume_days,
+                'moneynessMin': moneyness_min,
+                'moneynessMax': moneyness_max,
+                'gearingMin': gearing_min,
+                'gearingMax': gearing_max,
             },
         })
     except Exception as e:
