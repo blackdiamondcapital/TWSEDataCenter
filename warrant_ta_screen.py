@@ -10,6 +10,41 @@ from collections import defaultdict
 from typing import Any, Iterable
 
 
+# 權證代號會回收重發：同代號舊權證的成交需以本期發行日／名稱切掉。
+# 上市歐式權證的 exercise_start_date＝到期日，不能當發行日。
+WARRANT_ISSUE_START_SQL = """
+    COALESCE(
+        (SELECT CASE WHEN m.exercise_start_date < m.expiry_date THEN m.exercise_start_date END
+         FROM tw_warrant_master m WHERE m.warrant_code = {code_col}),
+        (SELECT p.listed_date FROM tpex_warrant_master p WHERE p.warrant_code = {code_col}),
+        DATE '1900-01-01'
+    )
+"""
+
+
+def _warrant_name_key(name):
+    return ''.join(str(name or '').split())
+
+
+def trim_reused_warrant_rows(rows, name_key='warrant_name'):
+    """rows 依日期遞增；只保留與最新一筆同名稱的最後連續區段。"""
+    if not rows:
+        return rows
+    latest = None
+    for r in reversed(rows):
+        latest = _warrant_name_key(r.get(name_key))
+        if latest:
+            break
+    if not latest:
+        return rows
+    for i in range(len(rows) - 1, -1, -1):
+        key = _warrant_name_key(rows[i].get(name_key))
+        if key and key != latest:
+            return rows[i + 1:]
+    return rows
+
+
+
 DEFAULT_GOLDEN_WAVE_PARAMS = {
     'fastMa': 30,
     'slowMa': 100,
@@ -530,10 +565,15 @@ def truthy_flag(val: Any) -> bool:
 
 
 def fetch_recent_bars_by_code(cursor, codes: list[str], limit_bars: int = 80) -> dict[str, list[dict[str, Any]]]:
-    """Load up to `limit_bars` recent OHLC bars per code (asc), TWSE then TPEX fill."""
+    """Load up to `limit_bars` recent OHLC bars per code (asc), TWSE then TPEX fill.
+
+    只取本期發行日之後的成交，並切掉代號回收前的舊權證資料。
+    """
     if not codes:
         return {}
     out: dict[str, list[dict[str, Any]]] = {}
+    keys = ('warrant_code', 'trade_date', 'open_price', 'high_price', 'low_price',
+            'close_price', 'volume', 'warrant_name')
 
     def load(sql: str, code_list: list[str]):
         if not code_list:
@@ -542,28 +582,17 @@ def fetch_recent_bars_by_code(cursor, codes: list[str], limit_bars: int = 80) ->
         rows = cursor.fetchall() or []
         by_code: dict[str, list] = defaultdict(list)
         for r in rows:
-            if isinstance(r, dict):
-                code = r.get('warrant_code')
-                if code:
-                    by_code[code].append(r)
-            else:
-                code = r[0]
-                if code:
-                    by_code[code].append({
-                        'warrant_code': r[0],
-                        'trade_date': r[1],
-                        'open_price': r[2],
-                        'high_price': r[3],
-                        'low_price': r[4],
-                        'close_price': r[5],
-                        'volume': r[6],
-                    })
+            item = r if isinstance(r, dict) else dict(zip(keys, r))
+            code = item.get('warrant_code')
+            if code:
+                by_code[code].append(item)
         for code, items in by_code.items():
             if out.get(code):
                 continue
             # rows come DESC by trade_date; reverse to ASC
+            items = trim_reused_warrant_rows(list(reversed(items)))
             bars = []
-            for item in reversed(items):
+            for item in items:
                 try:
                     close = float(item.get('close_price'))
                 except (TypeError, ValueError):
@@ -585,15 +614,18 @@ def fetch_recent_bars_by_code(cursor, codes: list[str], limit_bars: int = 80) ->
             if bars:
                 out[code] = bars
 
+    issue_start = WARRANT_ISSUE_START_SQL.format(code_col='t0.warrant_code')
     load(
-        """
-        SELECT warrant_code, trade_date, open_price, high_price, low_price, close_price, volume
+        f"""
+        SELECT warrant_code, trade_date, open_price, high_price, low_price, close_price, volume, warrant_name
         FROM (
-            SELECT warrant_code, trade_date, open_price, high_price, low_price, close_price, volume,
-                   ROW_NUMBER() OVER (PARTITION BY warrant_code ORDER BY trade_date DESC) AS rn
-            FROM tw_warrant_trade
-            WHERE warrant_code = ANY(%s)
-              AND close_price IS NOT NULL
+            SELECT t0.warrant_code, t0.trade_date, t0.open_price, t0.high_price, t0.low_price,
+                   t0.close_price, t0.volume, t0.warrant_name,
+                   ROW_NUMBER() OVER (PARTITION BY t0.warrant_code ORDER BY t0.trade_date DESC) AS rn
+            FROM tw_warrant_trade t0
+            WHERE t0.warrant_code = ANY(%s)
+              AND t0.close_price IS NOT NULL
+              AND t0.trade_date >= {issue_start}
         ) t
         WHERE rn <= %s
         ORDER BY warrant_code, trade_date DESC
@@ -603,14 +635,17 @@ def fetch_recent_bars_by_code(cursor, codes: list[str], limit_bars: int = 80) ->
     missing = [c for c in codes if c not in out]
     if missing:
         load(
-            """
-            SELECT warrant_code, trade_date, open_price, high_price, low_price, close_price, trade_volume AS volume
+            f"""
+            SELECT warrant_code, trade_date, open_price, high_price, low_price, close_price,
+                   trade_volume AS volume, warrant_name
             FROM (
-                SELECT warrant_code, trade_date, open_price, high_price, low_price, close_price, trade_volume,
-                       ROW_NUMBER() OVER (PARTITION BY warrant_code ORDER BY trade_date DESC) AS rn
-                FROM tpex_warrant_daily_quotes
-                WHERE warrant_code = ANY(%s)
-                  AND close_price IS NOT NULL
+                SELECT t0.warrant_code, t0.trade_date, t0.open_price, t0.high_price, t0.low_price,
+                       t0.close_price, t0.trade_volume, t0.warrant_name,
+                       ROW_NUMBER() OVER (PARTITION BY t0.warrant_code ORDER BY t0.trade_date DESC) AS rn
+                FROM tpex_warrant_daily_quotes t0
+                WHERE t0.warrant_code = ANY(%s)
+                  AND t0.close_price IS NOT NULL
+                  AND t0.trade_date >= {issue_start}
             ) t
             WHERE rn <= %s
             ORDER BY warrant_code, trade_date DESC

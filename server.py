@@ -10142,6 +10142,12 @@ def _warrant_row_int(val):
         return None
 
 
+from warrant_ta_screen import (  # noqa: E402
+    WARRANT_ISSUE_START_SQL,
+    trim_reused_warrant_rows as _trim_reused_warrant_rows,
+)
+
+
 def _warrant_price_change_from_row(close, price_change_raw):
     """依收盤與漲跌點數推算漲跌幅（%）。"""
     chg = _warrant_row_num(price_change_raw)
@@ -11463,10 +11469,11 @@ def warrants_portal_master_detail(code: str):
                     SELECT trade_date, turnover, volume, close_price, open_price, high_price, low_price, price_change
                     FROM tw_warrant_trade
                     WHERE warrant_code = %s
+                      AND trade_date >= {issue_start}
                     ORDER BY trade_date DESC
                     LIMIT 10
-                    """,
-                    (code,),
+                    """.format(issue_start=WARRANT_ISSUE_START_SQL.format(code_col='%s')),
+                    (code, code, code),
                 )
                 for r in cur.fetchall() or []:
                     recent.append({
@@ -11485,10 +11492,11 @@ def warrants_portal_master_detail(code: str):
                     SELECT trade_date, trade_value, trade_volume, close_price, open_price, high_price, low_price, price_change
                     FROM tpex_warrant_daily_quotes
                     WHERE warrant_code = %s
+                      AND trade_date >= {issue_start}
                     ORDER BY trade_date DESC
                     LIMIT 10
-                    """,
-                    (code,),
+                    """.format(issue_start=WARRANT_ISSUE_START_SQL.format(code_col='%s')),
+                    (code, code, code),
                 )
                 for r in cur.fetchall() or []:
                     recent.append({
@@ -12679,8 +12687,11 @@ def warrants_timeseries():
                     'data': [],
                 })
 
-            params: list = [code]
-            where = ['warrant_code = %s']
+            params: list = [code, code, code]
+            where = [
+                'warrant_code = %s',
+                'trade_date >= ' + WARRANT_ISSUE_START_SQL.format(code_col='%s'),
+            ]
             if start:
                 where.append('trade_date >= %s::date')
                 params.append(start)
@@ -12745,6 +12756,7 @@ def warrants_timeseries():
             rows = cur.fetchall() or []
             if not (start or end):
                 rows = list(reversed(rows))
+            rows = _trim_reused_warrant_rows(rows)
 
             # TWSE 官方成交檔無價格；若缺收盤價則用 STOCK_DAY 補齊並寫回
             if market == 'TWSE' and rows:
